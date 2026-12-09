@@ -6,7 +6,8 @@
   "main": "electron-main.js",
   "scripts": {
     "start": "electron .",
-    "check": "node --check electron-main.js && node --check electron-preload.js && node --check js/show-engine.js && node --check js/score-core.js && node --check js/show-room.js && node --check js/show-score.js && node --check js/score-audio.js && node --check core/score-pad-press-detector.js && node --check core/assigned-midi-resolver.js"
+    "check": "node --check electron-main.js && node --check electron-preload.js && node --check pc-midi-manager.js && node --check js/show-engine.js && node --check js/score-core.js && node --check js/show-room.js && node --check js/show-score.js && node --check js/score-audio.js && node --check core/score-pad-press-detector.js && node --check core/assigned-midi-resolver.js && node --check core/midi-profile-resolver.js",
+    "test": "node --test core/tests/*.test.js"
   },
   "devDependencies": {
     "electron": "^40.0.0"

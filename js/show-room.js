@@ -304,6 +304,7 @@ let pcMidiAccess = null;
 let pcMidiInput = null;
 let pcMidiEnabled = false;
 let pcMidiInitialized = false;
+let pcMidiAutoConnectPromise = null;
 let physicalMidiInventory = [];
 let physicalMidiInventoryReady = false;
 const MIDI_DEVICE_KEY = 'myrockomix-show-pc-midi-device';
@@ -418,9 +419,11 @@ function getBleDefinition(device) {
 async function refreshAuthorizedBleDevices({ request = false } = {}) {
   if (!navigator.bluetooth) return [];
   try {
-    let devices = [];
+    let devices = typeof navigator.bluetooth.getDevices === 'function'
+      ? await navigator.bluetooth.getDevices()
+      : [...pcBleAuthorizedDevices];
     if (request) {
-      console.info('SHOWROOM BLE: iniciando descubrimiento de Pocket/Mixer.');
+      console.info('SHOWROOM BLE: iniciando descubrimiento autorizado de Pocket/Mixer.');
       const discovered = await navigator.bluetooth.requestDevice({
         filters: [
           { name: BLE_POCKET_NAME },
@@ -431,94 +434,48 @@ async function refreshAuthorizedBleDevices({ request = false } = {}) {
         ],
         optionalServices: [BLE_MIDI_SERVICE],
       });
-      console.info('SHOWROOM BLE: dispositivo descubierto:', {
-        id: discovered?.id,
-        name: discovered?.name,
-      });
-      devices = [discovered];
+      devices = [...devices, discovered];
     }
     pcBleAuthorizedDevices = [...new Map(
-      devices.filter(device => getBleDefinition(device)).map(device => [device.id, device]),
+      devices.filter(device => device?.id && getBleDefinition(device)).map(device => [device.id, device]),
     ).values()];
   } catch (error) {
     if (error?.name !== 'NotFoundError') console.warn('SHOWROOM: no se pudieron consultar dispositivos BLE autorizados.', error);
   }
-  refreshPcMidiDevices(midiDeviceSelect?.value || '');
+  refreshPcMidiDevices(midiDeviceSelect?.value || rememberedPcMidiId);
   reportCurrentMidiDevices();
   return pcBleAuthorizedDevices;
 }
 
-function refreshPcMidiDevicesLegacy(preferredId = '') {
-  if (!midiDeviceSelect) return;
-  const inputs = availablePcMidiInputs();
-  console.info('SHOWROOM Web MIDI endpoints:', pcMidiAccess
-    ? [...pcMidiAccess.inputs.values()].map(input => ({
-      id: input.id,
-      name: input.name,
-      manufacturer: input.manufacturer,
-      state: input.state,
-      connection: input.connection,
-      accepted: inputs.includes(input),
-    }))
-    : []);
-  console.info('SHOWROOM MIDI endpoints descartados por falta de asociacion PnP:', pcMidiAccess
-    ? [...pcMidiAccess.inputs.values()].filter(input => !inputs.includes(input))
-    : []);
-  const previous = preferredId || midiDeviceSelect.value || '';
-  midiDeviceSelect.innerHTML = '';
-  const scanOption = document.createElement('option');
-  scanOption.value = 'midi-scan';
-  scanOption.textContent = 'ESCANEAR DISPOSITIVOS';
-  midiDeviceSelect.append(scanOption);
-  inputs.forEach(input => {
-    const option = document.createElement('option');
-    option.value = input.id;
-    option.textContent = input.name || `Dispositivo MIDI ${input.id}`;
-    const definition = { name: input.name || 'DISPOSITIVO MIDI' };
-    const device = { id: input.id };
-    option.textContent = `${definition.name} · ${device.id === pcBleDevice?.id ? 'CONECTADO' : 'DISPONIBLE'}`;
-    midiDeviceSelect.append(option);
+// Un mismo SMC puede aparecer como puerto MIDI y como BLE.
+// Si BLE ya está autorizado, se conserva una sola identidad visible (BLE).
+function getCanonicalMidiInventory() {
+  const availableInputs = availablePcMidiInputs();
+  const activeInput = availableInputs.find(input => input.id === pcMidiInput?.id) || null;
+  const activeInputDefinition = activeInput
+    ? BLE_DEVICE_DEFINITIONS.find(item => item.pattern.test(String(activeInput.name || '').trim()))
+    : null;
+
+  // Si ya está activo por Web MIDI, se conserva ese transporte. En reposo,
+  // un dispositivo BLE autorizado tiene prioridad sobre su alias MIDI duplicado.
+  const bleDevices = pcBleAuthorizedDevices.filter(device => {
+    const definition = getBleDefinition(device);
+    return definition && !(activeInputDefinition && !pcBleDevice
+      && definition.profileId === activeInputDefinition.profileId);
   });
-  if (false && pcBleDevice && !pcBleAuthorizedDevices.some(device => device.id === pcBleDevice.id)) {
-    const bleOption = document.createElement('option');
-    bleOption.value = pcBleDevice ? `ble:${pcBleDevice.id}` : 'ble-connect';
-    bleOption.textContent = pcBleDevice
-      ? `${pcBleDevice.name || 'SMC-PAD'} · BLUETOOTH CONECTADO`
-      : '';
-    midiDeviceSelect.append(bleOption);
-  }
-  for (const device of pcBleAuthorizedDevices) {
-    const option = document.createElement('option');
-    option.value = `ble:${device.id}`;
-    option.textContent = `${BLE_POCKET_NAME} · ${device.id === pcBleDevice?.id ? 'CONECTADO' : 'DISPONIBLE'}`;
-    midiDeviceSelect.append(option);
-  }
-  const bleOption = [...midiDeviceSelect.options].find(option => option.value === 'ble-connect' || option.value.startsWith('ble:'));
-  if (false && bleOption) {
-    bleOption.textContent = pcBleDevice
-      ? `${BLE_POCKET_NAME} · BLUETOOTH CONECTADO`
-      : `＋ Conectar ${BLE_POCKET_NAME}`;
-  }
-  const selectedBle = pcBleDevice && previous === `ble:${pcBleDevice.id}`;
-  const selectedInput = selectedBle ? null : (inputs.find(input => input.id === previous) || null);
-  const selectedAuthorizedBle = pcBleAuthorizedDevices.some(device => `ble:${device.id}` === previous);
-  const selected = selectedBle || selectedInput || selectedAuthorizedBle;
-  if (selectedBle) midiDeviceSelect.value = `ble:${pcBleDevice.id}`;
-  else if (selectedInput) midiDeviceSelect.value = selectedInput.id;
-  else if (selectedAuthorizedBle) midiDeviceSelect.value = previous;
-  else midiDeviceSelect.value = 'midi-scan';
-  renderMidiDevicePicker();
-  if (pcMidiInput && !inputs.some(input => input.id === pcMidiInput.id)) {
-    detachPcMidiInput();
-    setPcMidiUi(false, 'ENGINE - DISPOSITIVO MIDI DESCONECTADO');
-  }
-  if (pcMidiEnabled && !selected && !selectedBle) setMidiConnectionLabel(false);
+  const bleProfiles = new Set(bleDevices.map(device => getBleDefinition(device)?.profileId).filter(Boolean));
+  const inputs = availableInputs.filter(input => {
+    if (activeInput?.id === input.id) return true;
+    const definition = BLE_DEVICE_DEFINITIONS.find(item => item.pattern.test(String(input?.name || '').trim()));
+    return !definition || !bleProfiles.has(definition.profileId);
+  });
+  return { inputs, bleDevices };
 }
 
 function refreshPcMidiDevices(preferredId = '') {
   if (!midiDeviceSelect) return;
-  const inputs = availablePcMidiInputs();
-  const previous = preferredId || midiDeviceSelect.value || '';
+  const { inputs, bleDevices } = getCanonicalMidiInventory();
+  const previous = preferredId || midiDeviceSelect.value || rememberedPcMidiId || '';
   midiDeviceSelect.innerHTML = '';
   const scanOption = document.createElement('option');
   scanOption.value = 'midi-scan';
@@ -530,7 +487,7 @@ function refreshPcMidiDevices(preferredId = '') {
     option.textContent = input.name || `Dispositivo MIDI ${input.id}`;
     midiDeviceSelect.append(option);
   }
-  for (const device of pcBleAuthorizedDevices) {
+  for (const device of bleDevices) {
     const definition = getBleDefinition(device);
     if (!definition) continue;
     const option = document.createElement('option');
@@ -540,11 +497,13 @@ function refreshPcMidiDevices(preferredId = '') {
   }
   const selectedBle = pcBleDevice && previous === `ble:${pcBleDevice.id}`;
   const selectedInput = selectedBle ? null : (inputs.find(input => input.id === previous) || null);
-  const selectedAuthorizedBle = pcBleAuthorizedDevices.some(device => `ble:${device.id}` === previous);
+  const selectedAuthorizedBle = bleDevices.some(device => `ble:${device.id}` === previous);
   if (selectedBle) midiDeviceSelect.value = `ble:${pcBleDevice.id}`;
   else if (selectedInput) midiDeviceSelect.value = selectedInput.id;
   else if (selectedAuthorizedBle) midiDeviceSelect.value = previous;
-  else midiDeviceSelect.value = 'midi-scan';
+  else if (inputs.length + bleDevices.length === 1) {
+    midiDeviceSelect.value = bleDevices.length ? `ble:${bleDevices[0].id}` : inputs[0].id;
+  } else midiDeviceSelect.value = 'midi-scan';
   renderMidiDevicePicker();
   if (pcMidiInput && !inputs.some(input => input.id === pcMidiInput.id)) {
     detachPcMidiInput();
@@ -555,42 +514,18 @@ function refreshPcMidiDevices(preferredId = '') {
   }
 }
 
-function reportCurrentMidiDevicesLegacy() {
-  window.showHost?.reportMidiDevices?.([
-    ...availablePcMidiInputs().map(input => ({
-      deviceId: input.id,
-      deviceName: input.name || '',
-      manufacturer: input.manufacturer || '',
-      connected: pcMidiInput?.id === input.id,
-      state: pcMidiInput?.id === input.id ? 'connected' : input.state,
-    })),
-    ...pcBleAuthorizedDevices.map(device => ({
-      definition: getBleDefinition(device),
-      deviceId: `ble:${device.id}`,
-      deviceName: getBleDefinition(device)?.name || device.name || '',
-      deviceNameOriginal: device.name || getBleDefinition(device)?.name || '',
-      manufacturer: 'M-VAVE',
-      profileId: getBleDefinition(device)?.profileId,
-      profileName: getBleDefinition(device)?.profileName,
-      transport: 'ble-midi',
-      connected: pcBleDevice?.id === device.id,
-      state: pcBleDevice?.id === device.id ? 'connected' : 'available',
-    })),
-  ]);
-}
-
 function reportCurrentMidiDevices() {
+  const { inputs, bleDevices } = getCanonicalMidiInventory();
   window.showHost?.reportMidiDevices?.([
-    ...availablePcMidiInputs().map(input => ({
+    ...inputs.map(input => ({
       deviceId: input.id,
       deviceName: input.name || '',
       manufacturer: input.manufacturer || '',
       connected: pcMidiInput?.id === input.id,
       state: pcMidiInput?.id === input.id ? 'connected' : input.state,
     })),
-    ...pcBleAuthorizedDevices.map(device => {
+    ...bleDevices.map(device => {
       const definition = getBleDefinition(device);
-      if (!definition) return null;
       return {
         deviceId: `ble:${device.id}`,
         deviceName: definition.name,
@@ -602,8 +537,45 @@ function reportCurrentMidiDevices() {
         connected: pcBleDevice?.id === device.id,
         state: pcBleDevice?.id === device.id ? 'connected' : 'available',
       };
-    }).filter(Boolean),
+    }),
   ]);
+}
+
+// Si MIDI ya está habilitado, conecta el dispositivo preferido al aparecer.
+// Sin preferencia, solo auto-conecta cuando existe un único candidato compatible.
+async function autoConnectMidiDevice() {
+  if (!pcMidiEnabled || pcMidiInput || pcBleDevice || pcMidiAutoConnectPromise) return false;
+
+  const { inputs, bleDevices } = getCanonicalMidiInventory();
+  const candidates = [
+    ...inputs.map(input => ({ kind: 'midi', id: input.id, input })),
+    ...bleDevices.map(device => ({ kind: 'ble', id: `ble:${device.id}`, device })),
+  ];
+  const preferredId = rememberedPcMidiId || midiDeviceSelect?.value || '';
+  let candidate = candidates.find(item => item.id === preferredId);
+  if (!candidate && candidates.length === 1) candidate = candidates[0];
+  if (!candidate) return false;
+
+  pcMidiAutoConnectPromise = (async () => {
+    try {
+      if (candidate.kind === 'ble') {
+        setPcMidiUi(true, `CONECTANDO · ${getBleDefinition(candidate.device)?.name || 'BLUETOOTH MIDI'}`);
+        await connectPcBleMidi(candidate.device);
+      } else {
+        setPcMidiUi(true, `CONECTANDO · ${candidate.input.name || 'DISPOSITIVO MIDI'}`);
+        await attachPcMidiInput(candidate.input);
+      }
+      renderMidiDevicePicker();
+      return Boolean(pcMidiInput || pcBleDevice);
+    } catch (error) {
+      console.warn('SHOWROOM: no se pudo conectar automáticamente el dispositivo MIDI.', error);
+      return false;
+    } finally {
+      pcMidiAutoConnectPromise = null;
+    }
+  })();
+
+  return pcMidiAutoConnectPromise;
 }
 
 function sendRawMidiToEngine(input, data, timestamp = Date.now()) {
@@ -832,7 +804,9 @@ async function initializePcMidi() {
     try {
       pcMidiAccess = await navigator.requestMIDIAccess({ sysex: false });
        pcMidiAccess.onstatechange = () => {
-         void refreshPhysicalMidiInventory().then(() => refreshPcMidiDevices());
+         void refreshPhysicalMidiInventory()
+            .then(() => refreshAuthorizedBleDevices())
+            .then(() => autoConnectMidiDevice());
        };
     } catch (error) {
       console.warn('SHOWROOM: Web MIDI no disponible; se mantiene la opcion Bluetooth.', error);
@@ -856,14 +830,17 @@ async function enablePcMidi() {
     try {
       pcMidiAccess = await navigator.requestMIDIAccess({ sysex: false });
        pcMidiAccess.onstatechange = () => {
-         void refreshPhysicalMidiInventory().then(() => refreshPcMidiDevices());
+         void refreshPhysicalMidiInventory()
+            .then(() => refreshAuthorizedBleDevices())
+            .then(() => autoConnectMidiDevice());
        };
     } catch (error) {
       console.warn('SHOWROOM: Web MIDI no disponible; se mantiene la opción Bluetooth.', error);
     }
   }
-  refreshPcMidiDevices(midiDeviceSelect?.value || '');
+  refreshPcMidiDevices(midiDeviceSelect?.value || rememberedPcMidiId);
   reportCurrentMidiDevices();
+  if (await autoConnectMidiDevice()) return;
   const selectedValue = midiDeviceSelect?.value || '';
   if (selectedValue === 'ble-connect') {
     await connectPcBleMidi();
@@ -906,6 +883,7 @@ midiDeviceSelect?.addEventListener('change', async () => {
   if (value === 'midi-scan') {
     await refreshPhysicalMidiInventory();
     await refreshAuthorizedBleDevices({ request: true });
+    await autoConnectMidiDevice();
     if (!pcMidiInput && !pcBleDevice) setMidiConnectionLabel(false);
     renderMidiDevicePicker();
     return;
@@ -937,38 +915,6 @@ midiDeviceSelect?.addEventListener('change', async () => {
   renderMidiDevicePicker();
   return;
 
-  {
-  let disconnectPromise = Promise.resolve();
-  if (pcMidiEnabled) {
-    detachPcMidiInput();
-    disconnectPromise = disconnectPcBleMidi();
-    setPcMidiUi(false, 'ENGINE - DISPOSITIVO CAMBIADO - PULSA INICIAR');
-  }
-  const value = midiDeviceSelect.value;
-  if (value === 'ble-connect' || value.startsWith('ble:')) {
-    if (value.startsWith('ble:')) {
-      rememberedPcMidiId = value;
-      try { localStorage.setItem(MIDI_DEVICE_KEY, value); } catch {}
-    }
-    if (pcMidiEnabled) {
-      setPcMidiUi(true, `ENGINE · CONECTANDO · ${BLE_POCKET_NAME}`);
-      void disconnectPromise.then(() => value === 'ble-connect' ? connectPcBleMidi() : reconnectRememberedPcBleMidi().then((connected) => {
-        if (!connected && !pcBleDevice) return connectPcBleMidi();
-        return undefined;
-      }));
-    }
-    renderMidiDevicePicker();
-    return;
-  }
-  const selected = pcMidiAccess?.inputs.get(value);
-  if (selected) {
-    rememberedPcMidiId = selected.id;
-    try { localStorage.setItem(MIDI_DEVICE_KEY, selected.id); } catch {}
-    window.showHost?.reportMidiSelection?.(selected.id);
-  }
-  setMidiConnectionLabel(false);
-  renderMidiDevicePicker();
-  }
 });
 
 void initializePcMidi();
